@@ -16,7 +16,7 @@ try {
   tls.setDefaultCACertificates([...tls.getCACertificates('default'), ...tls.getCACertificates('system')]);
 } catch {}
 
-const { catalog, loadLatest, loadBotAll, request, driveUrl, normalize } = require('./lib/sources');
+const { catalog, loadLatest, loadBotAll, request, normalize, songUrl } = require('./lib/sources');
 const { tagLength, readPicture, retag } = require('./lib/id3');
 
 const WORK = path.join(os.tmpdir(), 'offline-player-bridge');
@@ -81,7 +81,7 @@ function makeWorker(timeoutFor) {
     const run = () => new Promise((resolve) => {
       const proc = ensure();
       const id = ++seq;
-      const timer = setTimeout(() => { waiting.delete(id); proc.kill(); resolve({ error: 'timeout' }); }, timeoutFor(req.action));
+      const timer = setTimeout(() => { waiting.delete(id); proc.kill(); resolve({ error: 'timeout' }); }, timeoutFor(req.action, req));
       waiting.set(id, (msg) => { clearTimeout(timer); waiting.delete(id); resolve(msg); });
       proc.stdin.write(`${JSON.stringify({ ...req, id })}\n`);
     });
@@ -91,7 +91,7 @@ function makeWorker(timeoutFor) {
   };
 }
 
-const mtp = makeWorker((a) => (a === 'song' ? 300000 : 45000));
+const mtp = makeWorker((a, req) => (a === 'song' ? 300000 : a === 'put' ? (req.wait + 30) * 1000 : 60000));
 const images = makeWorker(() => 120000);
 
 /* ---------- device state ---------- */
@@ -115,13 +115,15 @@ function onDeviceKeys() {
 
 // A failed put used to wait 40s and then hop to the other storage, stalling every scan behind it.
 // Now: the storage that worked last (remembered across runs) gets two quick tries before the others.
+// A big catalog over a slow cable needs longer than a small status file, or it is reported as failed while still copying.
 async function putFile(file) {
   const ordered = byCapacity().filter((s) => s.hasApp);
   ordered.sort((a, b) => (b.name === settings.channel) - (a.name === settings.channel));
+  const wait = Math.min(120, 15 + Math.ceil(fs.statSync(file).size / (1024 * 1024)) * 10);
   for (const s of ordered) {
     const tries = s.name === settings.channel ? 2 : 1;
     for (let i = 0; i < tries; i++) {
-      const reply = await mtp({ action: 'put', device, storage: s.name, file, wait: 15 });
+      const reply = await mtp({ action: 'put', device, storage: s.name, file, wait });
       if (reply.ok) {
         if (settings.channel !== s.name) {
           log('channel storage:', s.name);
@@ -195,23 +197,25 @@ let latestSongs = [];
 let sentCatalogHash = '';
 const safeId = (id) => id.replace(':', '_');
 
-async function ranged(driveId, end) {
-  const res = await request(driveUrl(driveId), { headers: { Range: `bytes=0-${end}` } });
-  if (res.status !== 206 && res.status !== 200) throw new Error(`drive ${res.status}`);
+async function ranged(url, end) {
+  const res = await request(url, { headers: { Range: `bytes=0-${end}` } });
+  if (res.status !== 206 && res.status !== 200) throw new Error(`cover ${res.status}`);
   return Buffer.from(await res.arrayBuffer());
 }
 
+// Songs without a cover image on the site: the picture inside the MP3, read from its first bytes.
 async function coverBytes(song) {
   if (song.cover) {
     const res = await request(song.cover);
     if (!res.ok) return null;
     return Buffer.from(await res.arrayBuffer());
   }
-  if (!song.driveId) return null;
-  const head = await ranged(song.driveId, 9);
+  const url = await songUrl(song).catch(() => '');
+  if (!url) return null;
+  const head = await ranged(url, 9);
   const size = tagLength(head);
   if (!size) return null;
-  const picture = readPicture(await ranged(song.driveId, Math.min(size, 3000000) - 1));
+  const picture = readPicture(await ranged(url, Math.min(size, 3000000) - 1));
   return picture ? picture.data : null;
 }
 
@@ -307,7 +311,9 @@ async function pushCatalog() {
 const safeName = (t) => t.replace(/[<>:"/\\|?*\u0000-\u001f]+/g, ' ').replace(/\s+/g, ' ').replace(/[. ]+$/, '').trim().slice(0, 120) || 'song';
 
 async function fetchAudio(id, song) {
-  const res = await request(song.url, { signal: AbortSignal.timeout(300000) });
+  const url = await songUrl(song);
+  if (!url) throw new Error('השיר לא זמין כרגע באתר');
+  const res = await request(url, { signal: AbortSignal.timeout(300000) });
   if (!res.ok) throw new Error('המקור לא זמין כרגע');
   if ((res.headers.get('content-type') || '').includes('text/html')) throw new Error('המקור החזיר דף במקום קובץ שמע');
   const total = +res.headers.get('content-length') || 0;
@@ -437,12 +443,17 @@ function handleInbox(name) {
   if (handled.has(name)) return;
   handled.add(name);
   const base = name.replace(/\.txt$/, '');
-  if (base.startsWith('hello-')) {
-    nextCatalog = 0;
-    return;
-  }
   acks.push(name);
   statusDirty = true;
+  // The app asks for the list when it opens, and again while it still has none. Send it even if it did not change:
+  // the copy that was sent may never have arrived.
+  if (base.startsWith('hello-')) {
+    sentCatalogHash = '';
+    coversSent.clear();
+    nextCatalog = 0;
+    log('list requested by the player');
+    return;
+  }
 
   let m = base.match(/^req-\d+-(\d+)-(.+)$/);
   if (m) {

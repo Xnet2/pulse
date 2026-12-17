@@ -393,8 +393,10 @@
     el('state').className = hasList ? 'state hidden' : 'state';
     if (!hasList) {
       el('stateTitle').textContent = !connected ? 'מחפש חיבור' : pcAlive ? 'טוען שירים' : 'מתחבר למחשב';
+      var slow = waitingSince && Date.now() - waitingSince > 90000;
       el('stateText').textContent = !connected ? 'חבר את הנגן למחשב בכבל'
-        : pcAlive ? 'אוסף את החדשים משלושת האתרים' : 'אם זה לוקח זמן, אשר בנגן העברת קבצים';
+        : !pcAlive ? 'אם זה לוקח זמן, אשר בנגן העברת קבצים'
+        : slow ? 'לוקח יותר מהרגיל. בדוק שיש אינטרנט במחשב' : 'אוסף את החדשים משלושת האתרים';
     }
 
     var banner = el('banner');
@@ -413,6 +415,18 @@
     var current = (status.storages || [])[storageIndex];
     el('conn').className = !connected ? 'conn' : !pcAlive ? 'conn wait' : 'conn on';
     el('connText').textContent = !connected ? 'לא מחובר' : !pcAlive ? 'מתחבר למחשב…' : 'מחובר · שומר אל ' + (current ? current.name : 'הנגן');
+  }
+
+  // The PC answers but no list arrived: ask it again every half minute, and say so after a while.
+  var waitingSince = 0, lastAsk = 0;
+  function askForCatalog() {
+    if (!pcAlive || latest.length) { waitingSince = 0; return; }
+    var now = Date.now();
+    if (!waitingSince) { waitingSince = now; lastAsk = now; return; }
+    if (now - lastAsk > 30000) {
+      lastAsk = now;
+      native.requestCatalog();
+    }
   }
 
   function loadCatalog(stamp) {
@@ -448,8 +462,10 @@
   function tick() {
     var state;
     try { state = JSON.parse(native.poll()); } catch (e) { return; }
-    connected = !!state.usb;
-    pcAlive = connected && state.statusAge >= 0 && state.statusAge < PC_TIMEOUT;
+    // Some devices report a PC port as an ordinary charger, so a fresh message from the PC also counts as connected.
+    pcAlive = state.statusAge >= 0 && state.statusAge < PC_TIMEOUT;
+    connected = !!state.usb || pcAlive;
+    askForCatalog();
 
     if (state.statusStamp !== seenStatus && state.status) {
       seenStatus = state.statusStamp;
@@ -544,6 +560,7 @@
     if (!node) return;
     node.focus();
     var top = scope() === document ? el('top') : null;
+    if (top && top.contains(node)) return;
     var r = node.getBoundingClientRect();
     var headerBottom = top ? top.getBoundingClientRect().bottom : 0;
     if (r.top < headerBottom + 6) window.scrollBy(0, r.top - headerBottom - 10);
@@ -559,6 +576,50 @@
     return null;
   }
 
+  // The first post that is not hidden under the header.
+  function firstVisiblePost() {
+    var headerBottom = el('top').getBoundingClientRect().bottom;
+    var all = el('feed').children;
+    for (var i = 0; i < all.length; i++) {
+      if (all[i].getBoundingClientRect().bottom > headerBottom + 20) return all[i];
+    }
+    return all[0];
+  }
+
+  // In the song sheet up/down scroll its text; only at the very top does up reach the close button.
+  function moveInSheet(dir, current) {
+    var sheet = el('sheet');
+    if (dir === 'down') {
+      if (current === el('sheetClose')) focusNode(el('sheetDl'));
+      else sheet.scrollTop += 120;
+    } else if (sheet.scrollTop > 0) {
+      sheet.scrollTop = Math.max(0, sheet.scrollTop - 120);
+    } else {
+      focusNode(el('sheetClose'));
+    }
+  }
+
+  // The header is walked in fixed rows (buttons, search box, source tabs, then the feed), not by position:
+  // the tabs sit in the sticky header over the feed, and guessing by position often found nothing below them.
+  function moveInHeader(dir, current) {
+    var tabs = el('tabs');
+    var search = el('search');
+    var searchOpen = isVisible(search);
+    var activeTab = tabs.querySelector('.on');
+    if (tabs.contains(current)) {
+      if (dir === 'down') { focusNode(firstVisiblePost()); return true; }
+      if (dir === 'up') { focusNode(searchOpen ? search : el('settingsBtn')); return true; }
+      return false;
+    }
+    if (current === search) {
+      if (dir === 'down') { focusNode(activeTab); return true; }
+      if (dir === 'up') { focusNode(el('searchToggle')); return true; }
+      return false;
+    }
+    if (dir === 'down') { focusNode(searchOpen ? search : activeTab); return true; }
+    return false;
+  }
+
   // Posts move as whole rows: up/down jumps post to post, left/right walks the post and its buttons.
   function move(dir) {
     var current = document.activeElement;
@@ -567,11 +628,14 @@
       focusNode(list.filter(function (n) { return n.className === 'post'; })[0] || list[0]);
       return;
     }
+    if (sheetSong && !settingsOpen && (dir === 'up' || dir === 'down')) { moveInSheet(dir, current); return; }
+    if (scope() === document && el('top').contains(current) && moveInHeader(dir, current)) return;
     var post = postOf(current);
     if (post && (dir === 'up' || dir === 'down')) {
       var sibling = dir === 'down' ? post.nextSibling : post.previousSibling;
       if (sibling) { focusNode(sibling); return; }
-      if (dir === 'down') return;
+      if (dir === 'up') { window.scrollTo(0, 0); focusNode(el('tabs').querySelector('.on')); }
+      return;
     }
     if (post && (dir === 'left' || dir === 'right')) {
       // Reading order in Hebrew: left goes forward (post → הורדה → פרטים), right goes back.

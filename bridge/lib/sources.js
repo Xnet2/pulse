@@ -27,14 +27,14 @@ const decode = (s) => s
 
 const normalize = (t) => t.replace(/[^\p{L}\p{N}]+/gu, '').toLowerCase();
 
-function makeSong({ id, source, title, artist, album, cover, url, driveId, date, duration, about }) {
+function makeSong({ id, source, title, artist, album, cover, url, driveId, date, duration, about, serial }) {
   const split = title.indexOf(' - ');
   const song = {
     id, source, title,
     artist: artist || (split > 0 ? title.slice(0, split) : ''),
     name: split > 0 ? title.slice(split + 3) : title,
     album: album || '', cover: cover || '', url, driveId: driveId || '', date: date || 0,
-    duration: duration || '', about: about || '',
+    duration: duration || '', about: about || '', serial: serial || '',
   };
   catalog.set(id, song);
   return song;
@@ -99,8 +99,51 @@ function botSong(s) {
   const title = name.includes(' - ') || !s.singer ? name : `${s.singer} - ${name}`;
   return makeSong({
     id: `s:${s.serial}`, source: 'bot', title, artist: s.singer, album: s.album,
-    url: driveUrl(s.driveId), driveId: s.driveId,
+    url: s.driveId ? driveUrl(s.driveId) : '', driveId: s.driveId || '', serial: String(s.serial),
   });
+}
+
+// Shir-Bot no longer lists Drive ids. Each serial is looked up in one of its download shards,
+// which point to its own download server (or, for a very new song, still to Drive).
+const BOT_SITE = 'https://shir-bot.ze-kal.top';
+let botShardSettings = null;
+const botShards = new Map();
+
+async function shardSettings() {
+  if (!botShardSettings || Date.now() - botShardSettings.at > 6 * 3600 * 1000) {
+    const html = await getText(`${BOT_SITE}/`).catch(() => '');
+    const count = html.match(/downloadFileCount\s*=\s*(\d+)/);
+    const origin = html.match(/r2Origin\s*=\s*"(https:\/\/[^"]+)"/);
+    botShardSettings = {
+      at: Date.now(),
+      count: count ? +count[1] : 64,
+      origin: origin ? origin[1] : 'https://media.shir-bot.ze-kal.top',
+    };
+  }
+  return botShardSettings;
+}
+
+async function resolveBotUrl(serial) {
+  const { count, origin } = await shardSettings();
+  const file = Number(serial) % count;
+  let shard = botShards.get(file);
+  if (!shard || Date.now() - shard.at > 3600 * 1000) {
+    shard = { at: Date.now(), data: JSON.parse(await getText(`${BOT}/r2/${file}.json`)) };
+    botShards.set(file, shard);
+  }
+  const entry = shard.data[serial];
+  if (!Array.isArray(entry)) return '';
+  const [, token, pendingDriveId] = entry;
+  if (typeof token === 'string' && /^[a-f0-9]{32}$/.test(token)) return `${origin}/download/${token}.mp3`;
+  if (typeof pendingDriveId === 'string' && /^[\w-]+$/.test(pendingDriveId)) return driveUrl(pendingDriveId);
+  return '';
+}
+
+// The address a song downloads from. Shir-Bot songs are looked up only when needed.
+async function songUrl(song) {
+  if (song.url) return song.url;
+  if (song.source === 'bot' && song.serial) return resolveBotUrl(song.serial);
+  return '';
 }
 
 async function loadBotLatest() {
@@ -108,13 +151,17 @@ async function loadBotLatest() {
   return list.slice(-BOT_LATEST).reverse().map(botSong);
 }
 
+// Kept for a few hours only: Shir-Bot may renumber older songs, and a stale list would download the wrong one.
+let botAllAt = 0;
 function loadBotAll() {
+  if (botAll && Date.now() - botAllAt > 6 * 3600 * 1000) botAll = null;
+  if (!botAll) botAllAt = Date.now();
   botAll ||= Promise.all(['all_songs', 'new_songs'].map((f) => getText(`${BOT}/${f}.json`).then(JSON.parse)))
     .then(([all, fresh]) => {
       const seen = new Set();
       return [...fresh.reverse(), ...all.reverse()].filter((s) => {
-        if (!s.driveId || seen.has(s.driveId)) return false;
-        seen.add(s.driveId);
+        if (s.serial == null || seen.has(String(s.serial))) return false;
+        seen.add(String(s.serial));
         return true;
       }).map(botSong);
     })
@@ -173,4 +220,4 @@ async function search(query) {
   return out;
 }
 
-module.exports = { catalog, loadLatest, loadBotAll, search, normalize, request, driveUrl };
+module.exports = { catalog, loadLatest, loadBotAll, search, normalize, request, driveUrl, songUrl };

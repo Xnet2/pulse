@@ -1,6 +1,8 @@
 package il.offlineplayer.music;
 
+import android.Manifest;
 import android.app.Activity;
+import android.content.pm.PackageManager;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.graphics.Color;
@@ -30,6 +32,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 public class MainActivity extends Activity {
+    private static final String STORAGE = Manifest.permission.WRITE_EXTERNAL_STORAGE;
     private static final Pattern DATA_FILE = Pattern.compile("^(catalog|status|covers)-(\\d+)-(\\d+)\\.\\w+$");
 
     private WebView web;
@@ -61,7 +64,10 @@ public class MainActivity extends Activity {
         setContentView(web);
         web.requestFocus();
         web.loadUrl("file:///android_asset/index.html");
-        for (File dir : dirs()) touch(new File(dir, "hello-" + System.currentTimeMillis() + ".txt"));
+        if (Build.VERSION.SDK_INT >= 23 && checkSelfPermission(STORAGE) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[] { STORAGE, Manifest.permission.READ_EXTERNAL_STORAGE }, 1);
+        }
+        hello();
         new Thread(new Runnable() {
             @Override public void run() { pollLoop(); }
         }).start();
@@ -87,20 +93,40 @@ public class MainActivity extends Activity {
         });
     }
 
+    // With the new permission the shared "Pulse" folder can be created, so the PC is asked again right away.
+    @Override
+    public void onRequestPermissionsResult(int code, String[] permissions, int[] results) {
+        hello();
+    }
+
     @Override
     protected void onDestroy() {
         alive = false;
         super.onDestroy();
     }
 
+    // Asks the PC to send the song list, even if it thinks it already did.
+    private void hello() {
+        for (File dir : dirs()) touch(new File(dir, "hello-" + System.currentTimeMillis() + ".txt"));
+    }
+
+    // The app's own folder on each storage, and next to it a plain "Pulse" folder at the top of the storage.
+    // On Android 11 and later the PC often cannot see or write to the app's own folder; the shared one works there.
     private List<File> dirs() {
         List<File> out = new ArrayList<File>();
         File[] all = getExternalFilesDirs(null);
         if (all == null) return out;
+        boolean canShare = Build.VERSION.SDK_INT < 23 || checkSelfPermission(STORAGE) == PackageManager.PERMISSION_GRANTED;
         for (File f : all) {
             if (f == null) continue;
             f.mkdirs();
             if (f.isDirectory()) out.add(f);
+            String path = f.getAbsolutePath();
+            int cut = path.indexOf("/Android/data/");
+            if (!canShare || cut < 0) continue;
+            File shared = new File(path.substring(0, cut), "Pulse");
+            shared.mkdirs();
+            if (shared.isDirectory() && shared.canWrite()) out.add(shared);
         }
         return out;
     }
@@ -292,6 +318,11 @@ public class MainActivity extends Activity {
         public void requestCovers(String serials) {
             String name = "cov-" + System.currentTimeMillis() + "-" + serials + ".txt";
             for (File dir : dirs()) touch(new File(dir, name));
+        }
+
+        @JavascriptInterface
+        public void requestCatalog() {
+            hello();
         }
     }
 }

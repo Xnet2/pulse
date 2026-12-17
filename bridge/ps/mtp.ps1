@@ -2,11 +2,25 @@
 [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
 [Console]::InputEncoding = New-Object System.Text.UTF8Encoding($false)
 $ErrorActionPreference = 'Stop'
-$AppPath = 'Android\data\il.offlineplayer.music\files'
+# Where the app and the PC exchange files. On Android 11 and later the PC often cannot see or write to the app's own
+# folder, so the app also keeps a plain "Pulse" folder at the top of each storage. It comes first: only an app
+# version that can read it creates it, and a write to a blocked app folder can hang instead of failing.
+$AppPaths = @('Pulse', 'Android\data\il.offlineplayer.music\files')
 Add-Type -AssemblyName PresentationCore, WindowsBase
 
+# Looking a name up directly is much faster than listing the folder: Android\data alone can hold hundreds of apps,
+# and listing it on every scan made some devices miss the scan time limit, so the player never showed as connected.
 function Get-Child($folder, $name) {
+  try { $i = $folder.ParseName($name); if ($i) { return $i } } catch {}
   foreach ($i in $folder.Items()) { if ($i.Name -eq $name) { return $i } }
+  return $null
+}
+
+function Get-AppFolder($storageFolder) {
+  foreach ($p in $AppPaths) {
+    $f = Get-PathFolder $storageFolder $p
+    if ($f) { return $f }
+  }
   return $null
 }
 
@@ -52,7 +66,7 @@ function Do-Scan($req) {
       if (-not $s.IsFolder) { continue }
       $capacity = 0
       if ($s.Path -match 'SID-\{[^,]*,,(\d+)\}') { $capacity = [double]$Matches[1] }
-      $app = Get-PathFolder $s.GetFolder $AppPath
+      $app = Get-AppFolder $s.GetFolder
       $inbox = @()
       if ($app) { $inbox = @($app.Items() | ForEach-Object { [string]$_.Name } | Where-Object { $_ -like 'req-*' -or $_ -like 'cov-*' -or $_ -like 'cfg-*' -or $_ -like 'hello-*' }) }
       $music = $null
@@ -71,7 +85,7 @@ function Do-Scan($req) {
 function Do-Put($req) {
   $s = Find-Storage $req.device $req.storage
   if (-not $s) { return @{ ok = $false; error = 'storage' } }
-  $folder = Get-PathFolder $s.GetFolder $AppPath
+  $folder = Get-AppFolder $s.GetFolder
   if (-not $folder) { return @{ ok = $false; error = 'app' } }
   $name = Split-Path -Leaf $req.file
   $folder.CopyHere([string]$req.file, 1044)

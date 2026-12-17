@@ -1,8 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="il.offlineplayer.music" android:versionCode="6" android:versionName="1.5">
+    package="il.offlineplayer.music" android:versionCode="7" android:versionName="1.6">
   <uses-sdk android:minSdkVersion="19" android:targetSdkVersion="25" />
-  <application android:label="Pulse" android:icon="@drawable/icon"
+  <!-- For the shared "Pulse" folder that the PC can reach on Android 11 and later -->
+  <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" />
+  <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" />
+  <application android:label="Pulse" android:icon="@drawable/icon" android:requestLegacyExternalStorage="true"
       android:theme="@android:style/Theme.Holo.Light.NoActionBar" android:hardwareAccelerated="true"
       android:allowBackup="false" android:supportsRtl="true">
     <activity android:name=".MainActivity" android:exported="true" android:screenOrientation="portrait"
